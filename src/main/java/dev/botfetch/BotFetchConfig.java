@@ -22,6 +22,8 @@ public final class BotFetchConfig {
     public String botName = "996_bot";
     /** 下单指令模板，可用占位符：{bot} {item} {count}。 */
     public String requestCommand = "/w {bot} find {item} {count}";
+    /** 取消任务指令模板，可用占位符：{bot}（留空则仅取消本地排队，不发私聊）。 */
+    public String stopCommand = "/w {bot} stop";
 
     /** 收到完成回复之后，是否自动召唤假人。 */
     public boolean summonEnabled = true;
@@ -54,6 +56,10 @@ public final class BotFetchConfig {
     public int replyTimeoutSeconds = 600;
     /** 材料清单「请求材料」一次最多排队多少种物品。 */
     public int batchMaxItems = 64;
+    /** 仓库实时库存 HTTP 地址（留空则不请求网络，支持填 http://host:port 或完整 /api/data）。 */
+    public String stockApiUrl = "http://202.189.4.7:8787/api/data";
+    /** 可选：本地 aibot 索引文件路径（如 E:/AIbot/data/index.json），HTTP 不可用时作为兜底。 */
+    public String stockIndexPath = "";
 
     private transient boolean dirty;
     private transient long lastChange;
@@ -75,6 +81,15 @@ public final class BotFetchConfig {
                     parsed.count = clamp(parsed.count, parsed.minCount, parsed.maxCount);
                     parsed.summonDelayTicks = Math.max(1, parsed.summonDelayTicks);
                     parsed.reach = Math.max(2, parsed.reach);
+                    if (parsed.stockApiUrl == null) {
+                        parsed.stockApiUrl = "http://202.189.4.7:8787/api/data";
+                    }
+                    if (parsed.stockIndexPath == null) {
+                        parsed.stockIndexPath = "";
+                    }
+                    if (parsed.stopCommand == null) {
+                        parsed.stopCommand = "/w {bot} stop";
+                    }
                     parsed.validateKeys();
                     cfg = parsed;
                 }

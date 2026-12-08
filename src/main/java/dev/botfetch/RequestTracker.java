@@ -1,14 +1,19 @@
 package dev.botfetch;
 
+import net.minecraft.client.MinecraftClient;
 import net.minecraft.text.Text;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -28,8 +33,31 @@ public final class RequestTracker {
         IDLE, WAITING, SUMMONING
     }
 
+    public enum TaskStatus {
+        RUNNING, RETRYING, QUEUED, DONE, FAILED
+    }
+
     /** 队列里的一项。 */
     public record Pending(TargetPicker.Target target, int count) {
+    }
+
+    /** 任务查看界面的单行快照。 */
+    public record TaskRow(TargetPicker.Target target, int count, TaskStatus status) {
+    }
+
+    /** 当前任务总览快照。 */
+    public record TaskSnapshot(
+            State state,
+            boolean active,
+            boolean batch,
+            int batchOk,
+            int batchFail,
+            int remainingCount,
+            long elapsedMillis,
+            int retrySeconds,
+            int retryAttempt,
+            List<String> summonNames,
+            List<TaskRow> rows) {
     }
 
     /** find 的完成回复。 */
@@ -57,6 +85,7 @@ public final class RequestTracker {
     private static List<String> fakeNames = List.of();
 
     private static final Deque<Pending> QUEUE = new ArrayDeque<>();
+    private static final List<TaskRow> SESSION_HISTORY = new ArrayList<>();
     private static boolean batch;
     private static int batchIndex;
     private static int batchTotal;
@@ -64,6 +93,15 @@ public final class RequestTracker {
     private static int batchFail;
     /** 整个批量过程中出现过的假人（最后一个任务结束后一起召唤）。 */
     private static final LinkedHashSet<String> batchFakeNames = new LinkedHashSet<>();
+
+    /** HTTP 整批提交模式（由 996_bot 统一分发给 996_bot + z1~z10 并行执行）。 */
+    private static final ConcurrentLinkedQueue<Runnable> MAIN_ACTIONS = new ConcurrentLinkedQueue<>();
+    private static boolean httpBatchMode;
+    private static String remoteJobId;
+    private static int remotePollTicks;
+    private static final Map<String, TargetPicker.Target> remoteTargetMap = new HashMap<>();
+    private static List<TaskRow> remoteRows = List.of();
+    private static List<Pending> fallbackQueueCopy = List.of();
 
     private static List<String> summonNames = List.of();
     private static int summonTicks;
@@ -84,7 +122,111 @@ public final class RequestTracker {
     }
 
     public static boolean isBusy() {
-        return state == State.WAITING;
+        return state == State.WAITING || retryPending != null;
+    }
+
+    /** 当前是否有正在执行、重试中、排队中或召唤中的任务。 */
+    public static boolean hasActiveTask() {
+        return state != State.IDLE || retryPending != null || !QUEUE.isEmpty();
+    }
+
+    /** 剩余未完成任务数（含正在执行/重试中 + 队列等待中）。 */
+    public static int activeTaskCount() {
+        if (httpBatchMode && state == State.WAITING) {
+            int rem = 0;
+            for (TaskRow row : remoteRows) {
+                if (row.status() == TaskStatus.RUNNING || row.status() == TaskStatus.QUEUED || row.status() == TaskStatus.RETRYING) {
+                    rem++;
+                }
+            }
+            return Math.max(rem, remoteRows.isEmpty() ? batchTotal : 0);
+        }
+        int active = QUEUE.size();
+        if (state == State.WAITING && target != null) {
+            active++;
+        } else if (retryPending != null) {
+            active++;
+        }
+        return active;
+    }
+
+    /** 构造给「查看任务」界面渲染用的实时快照。 */
+    public static TaskSnapshot snapshot() {
+        List<TaskRow> rows = new ArrayList<>();
+        if (httpBatchMode && state == State.WAITING && !remoteRows.isEmpty()) {
+            rows.addAll(remoteRows);
+        } else {
+            if (state == State.WAITING && target != null) {
+                rows.add(new TaskRow(target, count, TaskStatus.RUNNING));
+            } else if (retryPending != null) {
+                rows.add(new TaskRow(retryPending.target(), retryPending.count(), TaskStatus.RETRYING));
+            }
+            for (Pending p : QUEUE) {
+                rows.add(new TaskRow(p.target(), p.count(), TaskStatus.QUEUED));
+            }
+            for (int i = SESSION_HISTORY.size() - 1; i >= 0; i--) {
+                rows.add(SESSION_HISTORY.get(i));
+            }
+        }
+        long elapsed = (state == State.WAITING && sentAt > 0L)
+                ? Math.max(0L, System.currentTimeMillis() - sentAt)
+                : 0L;
+        int retrySec = retryTicks > 0 ? Math.max(1, (retryTicks + 19) / 20) : 0;
+        return new TaskSnapshot(
+                state,
+                hasActiveTask(),
+                batch,
+                batchOk,
+                batchFail,
+                activeTaskCount(),
+                elapsed,
+                retrySec,
+                retryCount,
+                List.copyOf(summonNames),
+                List.copyOf(rows));
+    }
+
+    /** 取消正在进行的任务与全部排队项，并在需要时通知机器人 stop。 */
+    public static boolean cancelAll() {
+        boolean hadActive = hasActiveTask();
+        boolean shouldStopBot = state == State.WAITING || retryPending != null;
+        boolean wasHttpBatch = httpBatchMode;
+        QUEUE.clear();
+        SESSION_HISTORY.clear();
+        clearRetry();
+        httpBatchMode = false;
+        remoteJobId = null;
+        remotePollTicks = 0;
+        remoteRows = List.of();
+        remoteTargetMap.clear();
+        fallbackQueueCopy = List.of();
+        state = State.IDLE;
+        target = null;
+        count = 1;
+        sentAt = 0L;
+        batch = false;
+        batchIndex = 0;
+        batchTotal = 0;
+        batchOk = 0;
+        batchFail = 0;
+        fakeNames = List.of();
+        batchFakeNames.clear();
+        summonNames = List.of();
+        summonTicks = 0;
+
+        if (hadActive) {
+            BotFetchConfig cfg = BotFetchClient.config;
+            if (wasHttpBatch && cfg != null && cfg.stockApiUrl != null && !cfg.stockApiUrl.isBlank()) {
+                BatchApiClient.cancelBatchAsync(cfg.stockApiUrl);
+            }
+            if (shouldStopBot && cfg != null && cfg.stopCommand != null && !cfg.stopCommand.isBlank()) {
+                BotFetchClient.sendCommand(cfg.stopCommand.replace("{bot}", cfg.botName));
+            }
+            Text msg = Text.translatable("message.botfetch.cancelled");
+            setNotice(msg, 0xFFFF8A65, 4000);
+            BotFetchClient.chat(msg);
+        }
+        return hadActive;
     }
 
     public static TargetPicker.Target target() {
@@ -102,6 +244,12 @@ public final class RequestTracker {
     /** 单条请求。 */
     public static void begin(TargetPicker.Target requested, int amount) {
         QUEUE.clear();
+        SESSION_HISTORY.clear();
+        httpBatchMode = false;
+        remoteJobId = null;
+        remoteRows = List.of();
+        remoteTargetMap.clear();
+        fallbackQueueCopy = List.of();
         batch = false;
         batchIndex = 0;
         batchTotal = 0;
@@ -112,18 +260,144 @@ public final class RequestTracker {
         send(requested, amount);
     }
 
-    /** 批量请求：逐个发送，全部结束后再召唤假人。 */
+    /**
+     * 批量请求：大件优先排序。
+     * 优先通过 HTTP /api/batch 一次性把整份清单发给 996_bot（由 996_bot 统一拆分，>10 种或 >10000 件自动上线 z1~z10 协同）；
+     * 若 HTTP 不可达则自动无缝回退到逐条私聊发送。
+     */
     public static void beginBatch(List<Pending> items) {
         QUEUE.clear();
-        QUEUE.addAll(items);
+        SESSION_HISTORY.clear();
+        httpBatchMode = false;
+        remoteJobId = null;
+        remotePollTicks = 0;
+        remoteRows = List.of();
+        remoteTargetMap.clear();
+        fallbackQueueCopy = List.of();
+
+        List<Pending> sorted = new ArrayList<>(items);
+        sorted.sort(Comparator.comparingInt(Pending::count).reversed());
+
         batch = true;
         batchIndex = 0;
-        batchTotal = items.size();
+        batchTotal = sorted.size();
         batchOk = 0;
         batchFail = 0;
         batchFakeNames.clear();
         clearRetry();
+
+        BotFetchConfig cfg = BotFetchClient.config;
+        String apiUrl = cfg == null || cfg.stockApiUrl == null ? "" : cfg.stockApiUrl.trim();
+        if (!apiUrl.isEmpty() && !sorted.isEmpty()) {
+            httpBatchMode = true;
+            state = State.WAITING;
+            target = sorted.get(0).target();
+            count = sorted.get(0).count();
+            sentAt = System.currentTimeMillis();
+            fallbackQueueCopy = List.copyOf(sorted);
+            List<TaskRow> initRows = new ArrayList<>();
+            for (Pending p : sorted) {
+                remoteTargetMap.put(WarehouseStock.normalizeKey(p.target().itemId()), p.target());
+                initRows.add(new TaskRow(p.target(), p.count(), TaskStatus.QUEUED));
+            }
+            remoteRows = initRows;
+
+            MinecraftClient mc = MinecraftClient.getInstance();
+            String requester = (mc != null && mc.player != null) ? mc.player.getName().getString() : "";
+            BatchApiClient.submitBatchAsync(apiUrl, requester, sorted, res -> MAIN_ACTIONS.add(() -> onHttpBatchSubmitted(res)));
+            return;
+        }
+
+        QUEUE.addAll(sorted);
         sendNext();
+    }
+
+    private static void onHttpBatchSubmitted(BatchApiClient.SubmitResult res) {
+        if (!httpBatchMode || state != State.WAITING) {
+            return;
+        }
+        if (res.ok()) {
+            remoteJobId = res.jobId();
+            remotePollTicks = 15;
+            if (res.useSwarm()) {
+                BotFetchClient.chat(Text.literal("§b[BotFetch] 已触发集群协同，996_bot 将自动上线 z1~z10 分发取货"));
+            }
+            return;
+        }
+        if (res.fallbackToWhisper()) {
+            BotFetchClient.LOGGER.info("[BotFetch] HTTP 批量接口不可用（{}），回退逐条私聊下单", res.error());
+            List<Pending> fallback = fallbackQueueCopy;
+            httpBatchMode = false;
+            remoteJobId = null;
+            remoteRows = List.of();
+            fallbackQueueCopy = List.of();
+            QUEUE.clear();
+            QUEUE.addAll(fallback);
+            sendNext();
+            return;
+        }
+        // 明确业务拒绝（如机器人正忙 409 / 无权限 403）
+        httpBatchMode = false;
+        remoteJobId = null;
+        remoteRows = List.of();
+        fallbackQueueCopy = List.of();
+        state = State.IDLE;
+        batch = false;
+        Text errText = Text.literal("§c[BotFetch] 批量下单被拒绝：" + (res.error() == null ? "未知错误" : res.error()));
+        setNotice(errText, 0xFF6B6B, 4000);
+        BotFetchClient.chat(errText);
+    }
+
+    private static void onHttpBatchStatus(BatchApiClient.RemoteStatus st) {
+        if (!httpBatchMode || state != State.WAITING || st == null) {
+            return;
+        }
+        if (remoteJobId != null && !remoteJobId.isEmpty() && st.jobId() != null && !st.jobId().isEmpty()
+                && !remoteJobId.equals(st.jobId())) {
+            return;
+        }
+        List<TaskRow> rows = new ArrayList<>();
+        for (BatchApiClient.RemoteItem it : st.items()) {
+            TargetPicker.Target t = remoteTargetMap.get(WarehouseStock.normalizeKey(it.item()));
+            if (t == null) {
+                continue;
+            }
+            TaskStatus ts = switch (it.status()) {
+                case "running" -> TaskStatus.RUNNING;
+                case "done" -> TaskStatus.DONE;
+                case "failed" -> TaskStatus.FAILED;
+                default -> TaskStatus.QUEUED;
+            };
+            rows.add(new TaskRow(t, it.count(), ts));
+        }
+        if (!rows.isEmpty()) {
+            remoteRows = rows;
+        }
+        batchOk = st.okCount();
+        batchFail = st.failCount();
+        batchIndex = Math.min(batchTotal, batchOk + batchFail + (st.remainingCount() > 0 ? 1 : 0));
+
+        if (!st.active() && ("done".equals(st.state()) || "failed".equals(st.state()) || "cancelled".equals(st.state()))) {
+            httpBatchMode = false;
+            remoteJobId = null;
+            remotePollTicks = 0;
+            fallbackQueueCopy = List.of();
+            SESSION_HISTORY.clear();
+            for (int i = remoteRows.size() - 1; i >= 0; i--) {
+                SESSION_HISTORY.add(remoteRows.get(i));
+            }
+            remoteRows = List.of();
+            state = State.IDLE;
+            if ("cancelled".equals(st.state())) {
+                batch = false;
+                return;
+            }
+            List<String> resolved = resolveNames(st.recipients());
+            if (!resolved.isEmpty()) {
+                batchFakeNames.addAll(resolved);
+            }
+            finishBatch();
+        }
     }
 
     private static void clearRetry() {
@@ -166,9 +440,19 @@ public final class RequestTracker {
     }
 
     public static void tick() {
+        Runnable action;
+        while ((action = MAIN_ACTIONS.poll()) != null) {
+            action.run();
+        }
         BotFetchConfig cfg = BotFetchClient.config;
         if (cfg == null) {
             return;
+        }
+        if (httpBatchMode && state == State.WAITING && remoteJobId != null) {
+            if (--remotePollTicks <= 0) {
+                remotePollTicks = 20;
+                BatchApiClient.pollStatusAsync(cfg.stockApiUrl, st -> MAIN_ACTIONS.add(() -> onHttpBatchStatus(st)));
+            }
         }
         if (retryTicks > 0 && state == State.IDLE) {
             if (--retryTicks == 0) {
@@ -181,6 +465,14 @@ public final class RequestTracker {
         }
         if (state == State.WAITING && System.currentTimeMillis() - sentAt > cfg.replyTimeoutSeconds * 1000L) {
             boolean wasBatch = batch;
+            if (httpBatchMode) {
+                httpBatchMode = false;
+                remoteJobId = null;
+                remoteRows = List.of();
+                fallbackQueueCopy = List.of();
+            } else if (target != null) {
+                SESSION_HISTORY.add(new TaskRow(target, count, TaskStatus.FAILED));
+            }
             QUEUE.clear();
             batch = false;
             state = State.IDLE;
@@ -210,6 +502,14 @@ public final class RequestTracker {
     /** 所有聊天消息都会进来，这里只认机器人那两句完成回复。 */
     public static void onChat(Text message) {
         if (state != State.WAITING) {
+            return;
+        }
+        if (httpBatchMode) {
+            // HTTP 整批模式下由 /api/batch/status 统一驱动完成与召唤；收到批量完成私聊时立刻触发一次拉取加快响应
+            String text = message.getString();
+            if (text != null && text.contains("批量完成")) {
+                remotePollTicks = 0;
+            }
             return;
         }
         String text = message.getString().replace('\n', ' ').replace('\r', ' ').trim();
@@ -275,7 +575,13 @@ public final class RequestTracker {
     }
 
     private static void advance(List<String> names, boolean ok) {
+        TargetPicker.Target finishedTarget = target;
+        int finishedCount = count;
         state = State.IDLE;
+        if (finishedTarget != null) {
+            SESSION_HISTORY.add(new TaskRow(finishedTarget, finishedCount,
+                    ok ? TaskStatus.DONE : TaskStatus.FAILED));
+        }
         if (ok) {
             retryCount = 0;
             batchOk++;
@@ -342,7 +648,7 @@ public final class RequestTracker {
                     cfg == null ? "996_bot" : cfg.botName);
             case SUMMONING -> Text.translatable("hud.botfetch.summoning",
                     String.join("、", summonNames));
-            default -> Text.translatable("hud.botfetch.hint");
+            default -> Text.empty();
         };
     }
 

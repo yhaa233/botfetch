@@ -1,6 +1,7 @@
 package dev.botfetch;
 
 import dev.botfetch.gui.BotFetchConfigScreen;
+import dev.botfetch.gui.BotFetchRequestScreen;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -8,7 +9,6 @@ import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
 import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.util.InputUtil;
 import net.minecraft.text.Text;
 import net.minecraft.util.Identifier;
 import org.lwjgl.glfw.GLFW;
@@ -34,9 +34,7 @@ public class BotFetchClient implements ClientModInitializer {
     private static boolean requestArmed;
     /** 组合键已经触发过，避免一直按住时反复打开界面。 */
     private static boolean comboFired;
-    /** 数量调节模式：Alt+V 开关，开启时滚轮改数量。 */
-    private static boolean adjusting;
-    /** 上一次保存配置的时间，滚轮调整用。 */
+    /** 上一次保存配置的时间。 */
     private static long lastFlush;
     /** 待写入聊天栏的消息（在 tick 里统一 flush）。 */
     private static final java.util.Queue<Text> QUEUED_CHAT = new java.util.ArrayDeque<>();
@@ -66,6 +64,7 @@ public class BotFetchClient implements ClientModInitializer {
                 LitematicaMaterials.addRequestButton(screen, () -> requestMaterials(screen));
             }
         });
+        WarehouseStock.refreshIfStale(0L);
         LOGGER.info("[BotFetch] 已加载，机器人：{}，下单键：{}，配置键：{}",
                 config.botName, config.requestKey, config.openConfigKeys);
     }
@@ -76,6 +75,7 @@ public class BotFetchClient implements ClientModInitializer {
         }
         if (client.player == null || client.world == null) {
             TargetPicker.clear();
+            RequestDraft.clear();
             return;
         }
         TargetPicker.update(client);
@@ -122,17 +122,13 @@ public class BotFetchClient implements ClientModInitializer {
                 return;
             }
             if (key == config.requestKey) {
-                if (isAltDown(client)) {
-                    toggleAdjusting();
-                } else {
-                    requestArmed = true;
-                }
+                requestArmed = true;
             }
         } else if (action == GLFW.GLFW_RELEASE) {
             HELD_KEYS.remove(key);
             if (key == config.requestKey && requestArmed) {
                 requestArmed = false;
-                request(client);
+                openRequestScreen(client);
             }
             if (!comboComplete()) {
                 comboFired = false;
@@ -156,27 +152,14 @@ public class BotFetchClient implements ClientModInitializer {
         client.setScreen(new BotFetchConfigScreen());
     }
 
-    private static void toggleAdjusting() {
-        adjusting = !adjusting;
-        chat(Text.translatable(adjusting ? "message.botfetch.adjust_on" : "message.botfetch.adjust_off"));
-    }
-
-    private static void request(MinecraftClient client) {
-        if (client.getNetworkHandler() == null) {
+    private static void openRequestScreen(MinecraftClient client) {
+        if (client.player == null || client.world == null) {
             return;
         }
-        TargetPicker.Target target = TargetPicker.current();
-        if (target == null) {
-            chat(Text.translatable("message.botfetch.no_target"));
-            return;
-        }
-        if (RequestTracker.isBusy()) {
-            chat(Text.translatable("message.botfetch.busy", config.botName));
-            return;
-        }
-        // 指令统一由 RequestTracker 发送（单条/批量共用同一条发送路径，别在这里再发一次）
-        RequestTracker.begin(target, config.count);
-        chat(Text.translatable("message.botfetch.sent", target.stack().getName(), config.count));
+        requestArmed = false;
+        HELD_KEYS.clear();
+        TargetPicker.update(client);
+        client.setScreen(new BotFetchRequestScreen(TargetPicker.current()));
     }
 
     /** 材料清单界面点「请求材料」：把缺口排进批量队列。 */
@@ -204,37 +187,6 @@ public class BotFetchClient implements ClientModInitializer {
         }
         RequestTracker.beginBatch(RequestTracker.toPending(needs));
         chat(Text.translatable("message.botfetch.batch_start", needs.size(), total));
-    }
-
-    /** 鼠标滚轮：只有调节模式才接管，返回 true 表示要吞掉这次滚轮。 */
-    public static boolean handleScroll(double amount) {
-        if (config == null || amount == 0.0D || !adjusting) {
-            return false;
-        }
-        MinecraftClient client = MinecraftClient.getInstance();
-        if (client.player == null || client.world == null || client.currentScreen != null) {
-            return false;
-        }
-        boolean shift = isKeyDown(client, GLFW.GLFW_KEY_LEFT_SHIFT) || isKeyDown(client, GLFW.GLFW_KEY_RIGHT_SHIFT);
-        int step = Math.max(1, shift ? config.scrollShiftStep : config.scrollStep);
-        int delta = amount > 0.0D ? step : -step;
-        config.count = BotFetchConfig.clamp(config.count + delta, config.minCount, config.maxCount);
-        config.markDirty();
-        lastFlush = 0L;
-        return true;
-    }
-
-    public static boolean isAdjusting() {
-        return adjusting;
-    }
-
-    private static boolean isKeyDown(MinecraftClient client, int keyCode) {
-        return InputUtil.isKeyPressed(client.getWindow(), keyCode);
-    }
-
-    /** 是否按住 Alt（左右都算）。 */
-    public static boolean isAltDown(MinecraftClient client) {
-        return isKeyDown(client, GLFW.GLFW_KEY_LEFT_ALT) || isKeyDown(client, GLFW.GLFW_KEY_RIGHT_ALT);
     }
 
     public static void chat(Text text) {
